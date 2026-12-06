@@ -26,6 +26,7 @@ import numpy as np
 import pandas as pd
 import skimage as ski
 from scipy import ndimage as ndi
+from matplotlib.colors import to_rgba
 from matplotlib.lines import Line2D
 from matplotlib.patches import Rectangle
 from skimage.draw import line as draw_line
@@ -71,15 +72,20 @@ def bboxes_to_mask(bboxes, shape):
     return out
 
 
-def show_bboxes(ax, img, bboxes, color="red", **imshow_kwargs):
-    """Draw boxes on top of an image."""
+def show_bboxes(ax, img, bboxes, color="red", fill_alpha=0.0, linewidth=1.5, **imshow_kwargs):
+    """Draw boxes on top of an image; fill_alpha > 0 adds a transparent fill."""
     ax.imshow(img, **imshow_kwargs)
     for min_row, min_col, max_row, max_col in bboxes:
         ax.add_patch(Rectangle(
             (min_col, min_row), max_col - min_col, max_row - min_row,
-            fill=False, edgecolor=color, linewidth=1.5,
+            facecolor=to_rgba(color, fill_alpha), edgecolor=color, linewidth=linewidth,
         ))
     ax.axis("off")
+
+
+def gt_window_bboxes(mask):
+    """Bounding boxes of the GT windows (connected components of mask == WINDOW)."""
+    return labels_to_bboxes(label(mask == WINDOW), min_area=0, max_area=np.inf)
 
 
 @dataclass
