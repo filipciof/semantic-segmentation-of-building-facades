@@ -8,8 +8,11 @@ A detector is built from:
 - a *stages function* img -> dict of binary images; "binary" is the final
   foreground the regions are taken from, other keys are intermediate steps
   (used by the miss analysis, e.g. "raw" = before cleanup),
-- area limits: connected regions of "binary" with area in [min_area, max_area]
-  become boxes.
+- area limits: regions with area in [min_area, max_area] become boxes.
+
+Regions are the connected components of "binary", unless the stages function
+also returns "labels" (a label image, 0 = background), e.g. after splitting
+merged regions with watershed; then those labels are used as they are.
 
 New variants: write a new stages function and wrap it in Detector, e.g.
     Detector(partial(threshold_mode_stages, block_size=31), min_area=50, max_area=900)
@@ -22,6 +25,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import skimage as ski
+from scipy import ndimage as ndi
 from matplotlib.lines import Line2D
 from matplotlib.patches import Rectangle
 from skimage.draw import line as draw_line
@@ -29,8 +33,8 @@ from skimage.feature import canny
 from skimage.filters import threshold_local
 from skimage.filters.rank import modal
 from skimage.measure import label, regionprops
-from skimage.morphology import dilation, footprint_rectangle
-from skimage.segmentation import clear_border
+from skimage.morphology import dilation, footprint_rectangle, h_maxima
+from skimage.segmentation import clear_border, watershed
 from skimage.transform import probabilistic_hough_line
 
 from src.dataloader import WINDOW_NEW as WINDOW
@@ -40,13 +44,23 @@ from src.dataloader import WINDOW_NEW as WINDOW
 # ---------------------------------------------------------------------------
 
 
-def regions_to_bboxes(binary, min_area=70, max_area=700):
-    """Bounding boxes (min_row, min_col, max_row, max_col) of connected regions with area in [min_area, max_area]."""
+def labels_to_bboxes(labels, min_area=70, max_area=700):
+    """Bounding boxes (min_row, min_col, max_row, max_col) of labelled regions with area in [min_area, max_area]."""
     return [
         region.bbox
-        for region in regionprops(label(binary))
+        for region in regionprops(labels)
         if min_area <= region.area <= max_area
     ]
+
+
+def regions_to_bboxes(binary, min_area=70, max_area=700):
+    """Bounding boxes of the connected regions of a binary image with area in [min_area, max_area]."""
+    return labels_to_bboxes(label(binary), min_area, max_area)
+
+
+def stage_regions(stages):
+    """Label image of a detector's regions: stages["labels"] if given, else connected components of stages["binary"]."""
+    return stages["labels"] if "labels" in stages else label(stages["binary"])
 
 
 def bboxes_to_mask(bboxes, shape):
@@ -77,7 +91,7 @@ class Detector:
     max_area: int
 
     def __call__(self, img):
-        return regions_to_bboxes(self.stages_fn(img)["binary"], self.min_area, self.max_area)
+        return labels_to_bboxes(stage_regions(self.stages_fn(img)), self.min_area, self.max_area)
 
 
 # ---------------------------------------------------------------------------
@@ -133,9 +147,10 @@ detect_windows_hough = Detector(hough_stages, min_area=20, max_area=700)
 # ---------------------------------------------------------------------------
 
 
-def threshold_dark(gray, block_size=21):
-    """Pixels darker than their local neighbourhood (windows are usually darker than the facade)."""
-    return gray < threshold_local(gray, block_size=block_size)
+def threshold_dark(gray, block_size=21, offset=0.0):
+    """Pixels darker than their local (Gaussian-weighted) mean by more than `offset`
+    (windows are usually darker than the facade)."""
+    return gray < threshold_local(gray, block_size=block_size, offset=offset)
 
 
 def mode_filter(binary, size=5):
@@ -151,6 +166,40 @@ def threshold_mode_stages(img, block_size=21, mode_size=5):
 
 
 detect_windows_threshold_mode = Detector(threshold_mode_stages, min_area=70, max_area=700)
+
+
+# ---------------------------------------------------------------------------
+# Approach 3: Local threshold (offset) + mode filter + distance watershed
+# Parameters from Experiment 1 in notebooks/matg/improve_threshold.ipynb
+# ---------------------------------------------------------------------------
+
+
+def watershed_split(binary, h=2):
+    """Split touching blobs: watershed on the inverted distance transform, one marker per h-maximum.
+
+    Blob centres are distance peaks; thin bridges are low "passes" between them, where the floods
+    meet. A peak must stand at least h above its surroundings to become a marker, so the flat
+    ridges of thin strips (distance ~1-2) don't get their own markers.
+    Returns (distance, markers, labels).
+    """
+    distance = ndi.distance_transform_edt(binary)
+    markers = label(h_maxima(distance, h))
+    return distance, markers, watershed(-distance, markers, mask=binary)
+
+
+def threshold_watershed_stages(img, block_size=15, offset=0.01, mode_size=3, h=2):
+    """Offset local threshold ("raw") -> mode filter ("binary") -> distance watershed ("labels")."""
+    gray = ski.color.rgb2gray(img)
+    raw = threshold_dark(gray, block_size, offset)
+    binary = mode_filter(raw, mode_size)
+    distance, markers, labels = watershed_split(binary, h)
+    return {
+        "gray": gray, "raw": raw, "binary": binary,
+        "distance": distance, "markers": markers, "labels": labels,
+    }
+
+
+detect_windows_watershed = Detector(threshold_watershed_stages, min_area=70, max_area=700)
 
 
 # ---------------------------------------------------------------------------
@@ -237,6 +286,47 @@ def evaluate_all(detectors, splits):
     return per_image, results
 
 
+ORACLE_THRESHOLDS = (0.25, 0.5, 0.75)
+
+
+def box_window_fraction(bboxes, mask):
+    """For each box: the share of its pixels that are GT window."""
+    gt = mask == WINDOW
+    return np.array([gt[r0:r1, c0:c1].mean() for r0, c0, r1, c1 in bboxes])
+
+
+def oracle_filter(bboxes, mask, min_window_fraction=0.5):
+    """A perfect keep/drop classifier: keep the boxes that are at least min_window_fraction window."""
+    if len(bboxes) == 0:
+        return bboxes
+    keep = box_window_fraction(bboxes, mask) >= min_window_fraction
+    return [box for box, k in zip(bboxes, keep) if k]
+
+
+def evaluate_oracle(detectors, splits, thresholds=ORACLE_THRESHOLDS):
+    """Metrics after an oracle classifier (uses the ground truth!) filters each detector's boxes.
+
+    "oracle >= t" keeps boxes that are at least t window; "all boxes" is the unfiltered detector.
+    Shows the best final result a perfect window / not-window classifier could reach on these
+    candidates. Each detector runs once per image. Returns (per_image, results) like evaluate_all.
+    """
+    rows = []
+    for approach_name, detect_fn in detectors.items():
+        for split_name, split in splits.items():
+            for img, mask in zip(split["images"], split["masks"]):
+                bboxes = detect_fn(img)
+                variants = {"all boxes": bboxes}
+                for t in thresholds:
+                    variants[f"oracle >= {t:.0%}"] = oracle_filter(bboxes, mask, t)
+                for filter_name, kept in variants.items():
+                    rows.append({**image_metrics(kept, mask), "approach": approach_name,
+                                 "split": split_name, "filter": filter_name})
+    per_image = pd.DataFrame(rows)
+    per_image["pixel recall"] = per_image["inter"] / per_image["gt_area"].replace(0, np.nan)
+    results = per_image.groupby(["approach", "split", "filter"], sort=False).apply(summarise).round(3)
+    return per_image, results
+
+
 def plot_metric_histograms(per_image, metrics=("iou", "pixel recall")):
     """Per-image histograms: one row per metric, one column per split, approaches overlaid."""
     split_names = per_image["split"].unique()
@@ -265,7 +355,10 @@ def plot_metric_histograms(per_image, metrics=("iou", "pixel recall")):
 # Miss analysis
 # ---------------------------------------------------------------------------
 
-REASON_ORDER = ["found", "not in binary", "removed by mode filter", "region too big", "region too small", "fragmented"]
+REASON_ORDER = [
+    "found", "not in binary", "removed by mode filter", "not labelled",
+    "region too big", "region too small", "fragmented",
+]
 
 REASON_COLORS = {
     "found": "lime",
@@ -274,6 +367,7 @@ REASON_COLORS = {
     "region too big": "magenta",
     "region too small": "cyan",
     "fragmented": "yellow",
+    "not labelled": "white",
 }
 
 
@@ -285,15 +379,17 @@ def window_miss_reasons(img, mask, detector, found_at=0.5, in_binary_at=0.5):
     - not in binary: < in_binary_at of the window's pixels are foreground in stages["binary"]
       ("removed by mode filter" instead, if stages["raw"] exists and had the window)
     - region too big / too small: the region holding most of the window failed the area filter
+    - not labelled: the window is foreground but in no region (only with stages["labels"],
+      e.g. a watershed component that got no marker)
     - fragmented: that region was kept, but its box covers < found_at of the window
     """
     gt_labels = label(mask == WINDOW)
     stages = detector.stages_fn(img)
     binary = stages["binary"]
-    regions = label(binary)
+    regions = stage_regions(stages)
     region_areas = np.bincount(regions.ravel())
     coverage = best_box_coverage(
-        regions_to_bboxes(binary, detector.min_area, detector.max_area), gt_labels
+        labels_to_bboxes(regions, detector.min_area, detector.max_area), gt_labels
     )
 
     rows = []
@@ -309,6 +405,8 @@ def window_miss_reasons(img, mask, detector, found_at=0.5, in_binary_at=0.5):
                 reason = "removed by mode filter"
             else:
                 reason = "not in binary"
+        elif not (regions[rr, cc] > 0).any():
+            reason = "not labelled"  # foreground, but in no region (e.g. watershed gave it no marker)
         else:
             overlapping = regions[rr, cc]
             dominant = np.bincount(overlapping[overlapping > 0]).argmax()
@@ -373,10 +471,11 @@ def show_miss_reasons(detector, split, idx, title=""):
     rows = window_miss_reasons(img, mask, detector)
     windows = regionprops(label(mask == WINDOW))  # same order as rows
 
-    binary = detector.stages_fn(img)["binary"]
-    regions = label(binary)
+    stages = detector.stages_fn(img)
+    binary = stages["binary"]
+    regions = stage_regions(stages)
     region_areas = np.bincount(regions.ravel())
-    too_big = (region_areas > detector.max_area)[regions] & binary
+    too_big = (region_areas > detector.max_area)[regions] & (regions > 0)
 
     fig, ax = plt.subplots(1, 2, figsize=(12, 6))
     ax[0].imshow(img)
