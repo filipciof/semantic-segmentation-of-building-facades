@@ -29,6 +29,7 @@ from scipy import ndimage as ndi
 from matplotlib.colors import to_rgba
 from matplotlib.lines import Line2D
 from matplotlib.patches import Rectangle
+from PIL import Image
 from skimage.draw import line as draw_line
 from skimage.feature import canny
 from skimage.filters import threshold_local
@@ -98,6 +99,38 @@ class Detector:
 
     def __call__(self, img):
         return labels_to_bboxes(stage_regions(self.stages_fn(img)), self.min_area, self.max_area)
+
+
+# ---------------------------------------------------------------------------
+# Running a 256x256 detector on original-size images
+# ---------------------------------------------------------------------------
+
+
+def resize_like_dataloader(img, size=256):
+    """Resize an image exactly like src.dataloader does (PIL bilinear, stretched to size x size)."""
+    return np.array(Image.fromarray(img).resize((size, size), resample=Image.Resampling.BILINEAR))
+
+
+def scale_bboxes(bboxes, from_shape, to_shape):
+    """Map boxes from an image of from_shape (H, W) to to_shape, rounding outwards."""
+    sy, sx = to_shape[0] / from_shape[0], to_shape[1] / from_shape[1]
+    return [
+        (int(np.floor(r0 * sy)), int(np.floor(c0 * sx)),
+         min(int(np.ceil(r1 * sy)), to_shape[0]), min(int(np.ceil(c1 * sx)), to_shape[1]))
+        for r0, c0, r1, c1 in bboxes
+    ]
+
+
+@dataclass
+class ResizedDetector:
+    """Runs `detector` on the image resized to size x size (the resolution it was tuned at)
+    and returns the boxes in the original image's coordinates."""
+    detector: Callable
+    size: int = 256
+
+    def __call__(self, img):
+        small = resize_like_dataloader(img, self.size)
+        return scale_bboxes(self.detector(small), small.shape[:2], img.shape[:2])
 
 
 # ---------------------------------------------------------------------------
